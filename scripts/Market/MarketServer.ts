@@ -1,0 +1,542 @@
+// Haggle Street server: owns the shared market day (phases, clock, stalls,
+// shoppers, haggles, VIP, bots, quests) and broadcasts it to every client.
+import {
+  Component, component, property, subscribe, ExecuteOn, EventService, NetworkingService,
+  OnEntityStartEvent, OnWorldUpdateEvent, OnPlayerCreateEvent, OnPlayerDestroyEvent, LeaderboardsService,
+} from 'meta/worlds';
+import type {Entity, Maybe, OnWorldUpdateEventPayload, OnPlayerCreateEventPayload, OnPlayerDestroyEventPayload} from 'meta/worlds';
+import * as D from './MarketData';
+import {MarketStateEvent, MarketStatePayload, MarketPrivateEvent, MarketPrivatePayload, MarketActionEvent, MarketActionPayload, MarketFxEvent, MarketFxPayload} from './MarketNet';
+import {newHaggle, applyMove, botResolve} from './HaggleRules';
+import type {Haggle, Shopper} from './HaggleRules';
+
+// ---- tuning
+const BROADCAST_EVERY = 0.2;
+const SPAWN_EVERY = 3.2;
+const WALK_SPEED = 1.7;
+const WAIT_FOR_TAP = 14;
+const BOT_HAGGLE_DELAY = 2.6;
+const VIP_AT_LEFT = 0.55; // fraction of trading left when the VIP arrives
+const VIP_WINDOW = 18;
+const GATE_Z = -29;
+const EXIT_Z = 22;
+const LEADERBOARD = 'weekly_street';
+/** Bot stalls show the whole tier ladder along the street. */
+const BOT_TIERS = [1, 3, 0, 2, 4, 2, 1, 3];
+const BOT_NAMES = ['Mabel', 'Ozzie', 'Priya', 'Dez', 'Juno', 'Bart', 'Lola', 'Kit'];
+
+export interface Item { c: number; i: number; cost: number; price: number; }
+export interface Quest { k: string; p: number; done: boolean; }
+export interface Deal { name: string; shopper: string; price: number; value: number; profit: number; }
+export interface Stall {
+  owner: Maybe<Entity>; key: string; bot: boolean; name: string;
+  coins: number; rep: number; tier: number; decor: number;
+  stock: Item[]; bought: number; startCoins: number; dayRep: number; sold: number; fair: number;
+  quests: Quest[]; book: Set<number>; best: Deal | null; haggle: Haggle | null; vipBid: number; finds: string[];
+}
+
+function rnd(a: number, b: number): number { return a + Math.random() * (b - a); }
+function pickWeighted<T>(arr: T[], w: (t: T) => number): T | null {
+  let sum = 0; for (const a of arr) sum += Math.max(0, w(a));
+  if (sum <= 0) return null;
+  let r = Math.random() * sum;
+  for (const a of arr) { r -= Math.max(0, w(a)); if (r <= 0) return a; }
+  return arr[arr.length - 1];
+}
+
+@component()
+export class MarketServer extends Component {
+  /** Multiplies every frame's time; 3 speeds up test runs. */
+  @property() public timeScale: number = 1;
+
+  private isServer = false;
+  private stalls: Stall[] = [];
+  private shoppers: Shopper[] = [];
+  private nextShopperId = 1;
+  private phase = 0;
+  private timeLeft = D.PHASE_SECONDS[0];
+  private day = 1;
+  private offers: Item[] = [];
+  private spawnTimer = 0;
+  private sendTimer = 0;
+  private privTimer = 0;
+  private auto = false;
+  private vip = {state: 0, t: 0, winner: -1, bids: [] as number[]}; // 0 none yet, 1 bidding, 2 walking, 3 done
+  private botTimers: number[] = [];
+  private board = '';
+  private weekly = new Map<string, number>();
+
+  @subscribe(OnEntityStartEvent, {execution: ExecuteOn.Everywhere})
+  onStart(): void {
+    this.isServer = NetworkingService.get().isServerContext();
+    if (!this.isServer) return;
+    for (let i = 0; i < D.STALL_COUNT; i++) this.stalls.push(this.makeStall(i, null));
+    this.startPhase(0);
+    console.log('[market] server started, 8 stalls');
+  }
+
+  private makeStall(i: number, owner: Maybe<Entity>): Stall {
+    const s: Stall = {
+      owner, key: owner ? owner.toString() : '', bot: owner == null, name: owner ? 'Trader ' + (i + 1) : BOT_NAMES[i] + ' (bot)',
+      coins: D.START_COINS, rep: 0, tier: owner ? 0 : BOT_TIERS[i], decor: 0, stock: [], bought: 0, startCoins: D.START_COINS,
+      dayRep: 0, sold: 0, fair: 0, quests: [], book: new Set(), best: null, haggle: null, vipBid: -1, finds: [],
+    };
+    if (s.bot) s.rep = D.TIER_REP[s.tier];
+    s.quests = this.drawQuests();
+    return s;
+  }
+
+  private drawQuests(): Quest[] {
+    const pool = D.QUESTS.slice();
+    const out: Quest[] = [];
+    while (out.length < 3 && pool.length) out.push({k: pool.splice(Math.floor(Math.random() * pool.length), 1)[0].key, p: 0, done: false});
+    return out;
+  }
+
+  // ---------------- players
+  @subscribe(OnPlayerCreateEvent, {execution: ExecuteOn.Everywhere})
+  onPlayerCreate(p: OnPlayerCreateEventPayload): void {
+    if (!this.isServer) return;
+    this.claimStall(p.entity);
+  }
+
+  private claimStall(player: Maybe<Entity>): void {
+    if (player == null) return;
+    if (this.stallOf(player) >= 0) return;
+    const idx = this.stalls.findIndex((s) => s.bot);
+    if (idx < 0) return;
+    const old = this.stalls[idx];
+    const s = this.makeStall(idx, player);
+    s.stock = old.stock.map((it) => ({...it})); // keep what the bot left on the table
+    this.stalls[idx] = s;
+    console.log('[market] player took stall ' + idx);
+    this.sendPrivate(idx);
+  }
+
+  @subscribe(OnPlayerDestroyEvent, {execution: ExecuteOn.Everywhere})
+  onPlayerDestroy(p: OnPlayerDestroyEventPayload): void {
+    if (!this.isServer) return;
+    const idx = this.stallOf(p.entity);
+    if (idx < 0) return;
+    const s = this.stalls[idx];
+    s.owner = null; s.key = ''; s.bot = true; s.name = BOT_NAMES[idx] + ' (bot)'; s.haggle = null;
+    console.log('[market] stall ' + idx + ' back to a bot');
+  }
+
+  private stallOf(player: Maybe<Entity>): number {
+    if (player == null) return -1;
+    const k = player.toString();
+    return this.stalls.findIndex((s) => !s.bot && s.key === k);
+  }
+
+  // ---------------- phases
+  private phaseSeconds(p: number): number { return (this.auto ? D.AUTOPLAY_PHASE_SECONDS : D.PHASE_SECONDS)[p]; }
+
+  private startPhase(p: number): void {
+    this.phase = p;
+    this.timeLeft = this.phaseSeconds(p);
+    if (p === 0) {
+      this.offers = [];
+      for (let k = 0; k < D.OFFER_COUNT; k++) {
+        const c = Math.floor(Math.random() * 6);
+        const i = Math.min(19, Math.floor(Math.pow(Math.random(), 1.8) * 20));
+        this.offers.push({c, i, cost: D.wholesale(c, i), price: D.itemValue(c, i)});
+      }
+      for (const s of this.stalls) {
+        s.bought = 0; s.startCoins = s.coins; s.dayRep = 0; s.sold = 0; s.fair = 0; s.best = null; s.haggle = null; s.vipBid = -1; s.finds = [];
+        if (this.day > 1) s.quests = this.drawQuests();
+      }
+      this.botTimers = this.stalls.map(() => rnd(1, 4));
+      this.vip = {state: 0, t: 0, winner: -1, bids: []};
+    }
+    if (p === 1) for (const s of this.stalls) if (s.bot) for (const it of s.stock) it.price = Math.round(D.itemValue(it.c, it.i) * rnd(1.0, 1.3));
+    if (p === 3) {
+      this.postScores();
+      for (const sh of this.shoppers) if (sh.state !== 'leave') this.leave(sh);
+      for (const s of this.stalls) s.haggle = null;
+    }
+    this.fx({k: 'phase', p});
+    console.log('[market] day ' + this.day + ' phase ' + D.PHASE_NAMES[p]);
+  }
+
+  @subscribe(OnWorldUpdateEvent, {execution: ExecuteOn.Everywhere})
+  onUpdate(e: OnWorldUpdateEventPayload): void {
+    if (!this.isServer) return;
+    const dt = Math.min(0.1, e.deltaTime) * this.timeScale;
+    if (!(this.auto && this.phase === 3 && this.timeLeft <= 0)) this.timeLeft -= dt;
+    if (this.phase === 0) this.botBuy(dt);
+    if (this.phase === 2) this.trading(dt);
+    this.moveShoppers(dt);
+    if (this.timeLeft <= 0 && !(this.auto && this.phase === 3)) {
+      if (this.phase === 3) {
+        if (this.auto) { this.timeLeft = 0; } else { this.day++; this.startPhase(0); }
+      } else {
+        this.startPhase(this.phase + 1);
+      }
+    }
+    this.sendTimer -= dt;
+    if (this.sendTimer <= 0) { this.sendTimer = BROADCAST_EVERY; this.broadcast(); }
+    this.privTimer -= dt;
+    if (this.privTimer <= 0) { this.privTimer = 0.5; for (let i = 0; i < this.stalls.length; i++) if (!this.stalls[i].bot) this.sendPrivate(i); }
+  }
+
+  // ---------------- delivery
+  private buy(s: Stall, k: number): boolean {
+    const o = this.offers[k];
+    if (!o || s.bought >= D.MAX_STOCK || s.stock.length >= D.MAX_STOCK || s.coins < o.cost) return false;
+    s.coins -= o.cost; s.bought++;
+    s.stock.push({c: o.c, i: o.i, cost: o.cost, price: Math.round(D.itemValue(o.c, o.i) * 1.1)});
+    this.addToBook(s, o.c, o.i);
+    return true;
+  }
+  private addToBook(s: Stall, c: number, i: number): void {
+    const id = c * 20 + i;
+    if (!s.book.has(id)) { s.book.add(id); s.finds.unshift(D.itemName(c, i)); if (s.finds.length > 4) s.finds.pop(); }
+  }
+  private botBuy(dt: number): void {
+    this.stalls.forEach((s, idx) => {
+      if (!s.bot) return;
+      this.botTimers[idx] -= dt;
+      if (this.botTimers[idx] > 0 || s.stock.length >= 5) return;
+      this.botTimers[idx] = rnd(1.5, 4);
+      this.buy(s, Math.floor(Math.random() * this.offers.length));
+    });
+  }
+
+  // ---------------- trading
+  private trading(dt: number): void {
+    this.spawnTimer -= dt;
+    const active = this.shoppers.filter((s) => s.type < 5).length;
+    if (this.spawnTimer <= 0 && active < 16) {
+      this.spawnTimer = SPAWN_EVERY * (this.auto ? 0.4 : 1) * rnd(0.6, 1.3);
+      this.spawnShopper();
+    }
+    const total = this.phaseSeconds(2);
+    if (this.vip.state === 0 && this.timeLeft < total * VIP_AT_LEFT) {
+      this.vip.state = 1; this.vip.t = this.auto ? 8 : VIP_WINDOW;
+      this.spawnShopper(5);
+      this.fx({k: 'vip'});
+      for (const s of this.stalls) if (s.bot) this.vipBid(s);
+    }
+    if (this.vip.state === 1) {
+      this.vip.t -= dt;
+      if (this.vip.t <= 0) this.resolveVip();
+    }
+    // bots answer shoppers waiting at their stall
+    for (const sh of this.shoppers) {
+      if (sh.state !== 'wait') continue;
+      sh.wait -= dt;
+      const s = this.stalls[sh.stall];
+      if (s.bot && sh.wait < WAIT_FOR_TAP - BOT_HAGGLE_DELAY) {
+        const h = newHaggle(sh, s);
+        if (!h) { this.leave(sh); continue; }
+        const r = botResolve(h);
+        if (r.deal) this.closeDeal(sh.stall, h, r.price, false); else this.walkAway(sh, h, false);
+      } else if (sh.wait <= 0) {
+        this.leave(sh);
+      }
+    }
+  }
+
+  private spawnShopper(type = -1): void {
+    if (type < 0) {
+      const t = pickWeighted(D.SHOPPERS.map((x, k) => k), (k) => D.SHOPPERS[k].weight * (this.shoppers.filter((s) => s.type === k).length < D.POOL_PER_TYPE ? 1 : 0));
+      if (t == null) return;
+      type = t;
+    }
+    const sh: Shopper = {
+      id: this.nextShopperId++, type, x: rnd(-1.2, 1.2), z: type === 5 || Math.random() < 0.55 ? GATE_Z + 1 : EXIT_Z - 1, tx: 0, tz: EXIT_Z, state: 'walk', stall: -1, wait: 0,
+      fav: Math.floor(Math.random() * 6), checked: false, pf: 1, slot: this.poolSlot(type),
+    };
+    if (sh.slot < 0) return;
+    if (type < 5) this.chooseStall(sh);
+    this.shoppers.push(sh);
+  }
+  private poolSlot(type: number): number {
+    const used = new Set(this.shoppers.filter((s) => s.type === type).map((s) => s.slot));
+    const n = type === 5 ? 1 : D.POOL_PER_TYPE;
+    for (let k = 0; k < n; k++) if (!used.has(k)) return k;
+    return -1;
+  }
+  private chooseStall(sh: Shopper): void {
+    const busy = new Set(this.shoppers.filter((s) => s !== sh && s.stall >= 0 && s.state !== 'leave').map((s) => s.stall));
+    const ids = this.stalls.map((_, k) => k).filter((k) => !busy.has(k) && this.stalls[k].stock.length > 0);
+    const k = pickWeighted(ids, (k) => {
+      const s = this.stalls[k];
+      let w = D.TIER_PULL[s.tier] * (1 + s.rep / 120);
+      if (sh.type === 1 && s.stock.some((it) => it.c === sh.fav)) w *= 3;
+      if (!s.bot) w *= this.auto ? 4 : 1.8; // keep real players busy
+      return w;
+    });
+    if (k == null) { sh.tx = rnd(-1, 1); sh.tz = sh.z > -8 ? GATE_Z - 4 : EXIT_Z; sh.stall = -1; return; }
+    sh.stall = k;
+    const p = D.stallPos(k);
+    sh.tx = p.x > 0 ? 3.9 : -3.9; sh.tz = p.z + 0.2;
+  }
+
+  private moveShoppers(dt: number): void {
+    for (const sh of this.shoppers) {
+      if (sh.state === 'wait' || sh.state === 'haggle') continue;
+      const dx = sh.tx - sh.x, dz = sh.tz - sh.z;
+      const d = Math.sqrt(dx * dx + dz * dz);
+      const step = WALK_SPEED * (this.auto ? 1.5 : 1) * (sh.type === 0 ? 0.75 : sh.type === 5 ? 0.9 : 1) * dt;
+      if (d > step) {
+        // walk the lane first, then step across to the stall
+        const lane = sh.stall >= 0 && Math.abs(dz) > 1.2 ? 0 : 1;
+        const tx = lane ? sh.tx : Math.max(-1.6, Math.min(1.6, sh.x));
+        const ddx = tx - sh.x;
+        const L = Math.sqrt(ddx * ddx + dz * dz) || 1;
+        sh.x += (ddx / L) * step; sh.z += (dz / L) * step;
+        continue;
+      }
+      sh.x = sh.tx; sh.z = sh.tz;
+      if (sh.state === 'walk' && sh.stall >= 0) {
+        if (sh.type === 5) { this.vipBuy(sh); continue; }
+        if (this.phase !== 2) { this.leave(sh); continue; }
+        sh.state = 'wait'; sh.wait = WAIT_FOR_TAP;
+      } else if (sh.state === 'check') {
+        this.afterCheck(sh);
+      } else if (sh.state === 'walk' && sh.type === 5 && this.vip.state <= 1) {
+        // VIP strolls in the middle of the street while stalls compete
+        sh.tx = rnd(-1, 1); sh.tz = rnd(-16, 4);
+      } else {
+        sh.state = 'gone';
+      }
+    }
+    this.shoppers = this.shoppers.filter((s) => s.state !== 'gone');
+  }
+
+  private leave(sh: Shopper): void {
+    // head out by the nearer end of the street
+    sh.state = 'leave'; sh.stall = -1; sh.tx = rnd(-1.4, 1.4); sh.tz = sh.z > -8 ? EXIT_Z : GATE_Z - 4;
+  }
+
+  // ---------------- haggling
+  private onTap(si: number, id: number): void {
+    const s = this.stalls[si];
+    if (this.phase !== 2 || s.haggle) return;
+    const sh = this.shoppers.find((x) => x.id === id && x.stall === si && x.state === 'wait');
+    if (!sh) return;
+    const h = newHaggle(sh, s);
+    if (!h) { this.leave(sh); return; }
+    sh.state = 'haggle';
+    s.haggle = h;
+    console.log('[market] haggle opened stall ' + si + ' with ' + (h.type === 5 ? 'VIP' : D.SHOPPERS[h.type].key) + ' offer ' + h.offer + ' ask ' + h.ask);
+    this.fx({k: 'open', s: si});
+  }
+
+  private onMove(si: number, move: string): void {
+    const s = this.stalls[si];
+    const h = s.haggle;
+    if (!h) return;
+    const sh = this.shoppers.find((x) => x.id === h.shopperId);
+    if (!sh) { s.haggle = null; return; }
+    const r = applyMove(h, move, s);
+    sh.pf = h.patience / h.patience0;
+    this.fx({k: 'move', s: si, m: move});
+    if (r === 'deal') this.closeDeal(si, h, h.dealPrice, true);
+    else if (r === 'walk' || r === 'out') this.walkAway(sh, h, r === 'out');
+  }
+
+  private closeDeal(si: number, h: Haggle, price: number, human: boolean): void {
+    const s = this.stalls[si];
+    const sh = this.shoppers.find((x) => x.id === h.shopperId);
+    let value = 0, cost = 0; const names: string[] = [];
+    for (const slot of h.slots.slice().sort((a, b) => b - a)) {
+      const it = s.stock[slot];
+      if (!it) continue;
+      value += D.itemValue(it.c, it.i); cost += it.cost; names.push(D.itemName(it.c, it.i));
+      this.addToBook(s, it.c, it.i);
+      s.stock.splice(slot, 1);
+    }
+    s.coins += price; s.sold += h.slots.length;
+    const ratio = price / Math.max(1, value);
+    const fair = (ratio >= 0.75 && ratio <= 1.3) || (h.type === 3 && ratio <= 2.2) || h.type === 2;
+    const rep = fair ? 3 : ratio < 0.75 ? 1 : 0;
+    s.rep += rep; s.dayRep += rep; if (fair) s.fair++;
+    const profit = price - cost;
+    const deal: Deal = {name: names.join(' + '), shopper: h.type === 5 ? 'VIP' : D.SHOPPERS[h.type].label, price, value, profit};
+    if (!s.best || profit > s.best.profit) s.best = deal;
+    this.questEvent(s, h, price, value);
+    s.haggle = null;
+    if (sh) this.leave(sh);
+    this.fx({k: 'deal', s: si, price, x: sh ? sh.x : 0, z: sh ? sh.z : 0});
+    if (human) console.log('[market] deal stall ' + si + ' ' + deal.name + ' for ' + price + ' (value ' + value + ', rep +' + rep + ')');
+  }
+
+  private walkAway(sh: Shopper, h: Haggle, patienceOut: boolean): void {
+    const s = this.stalls[sh.stall];
+    if (patienceOut) { s.rep = Math.max(0, s.rep - 2); s.dayRep -= 2; this.fx({k: 'lost', s: sh.stall}); }
+    s.haggle = null;
+    // check the neighbouring stall's price for the same kind of thing
+    const want = h.slots.length ? s.stock[h.slots[0]] : undefined;
+    const ns = D.neighbours(sh.stall); // they glance at the price beside the stall even if someone is browsing there
+    if (!ns.length || sh.checked) { this.leave(sh); return; }
+    const k = ns[Math.floor(Math.random() * ns.length)];
+    sh.checked = true;
+    sh.home = sh.stall; sh.homeAsk = h.ask; sh.homeMax = h.max; sh.wantCat = want ? want.c : -1;
+    sh.patienceOut = patienceOut;
+    sh.stall = k; sh.state = 'check';
+    console.log('[market] shopper walked from stall ' + sh.home + ' to check neighbour ' + k);
+    const p = D.stallPos(k);
+    sh.tx = p.x > 0 ? 3.2 : -3.2; sh.tz = p.z + 1.0;
+  }
+
+  private afterCheck(sh: Shopper): void {
+    const n = this.stalls[sh.stall];
+    const max = sh.homeMax ?? 0;
+    const cand = n.stock.map((it, k) => ({it, k})).filter((o) => (sh.wantCat! < 0 || o.it.c === sh.wantCat) && o.it.price <= max);
+    if (cand.length && this.phase === 2) {
+      const o = cand.sort((a, b) => a.it.price - b.it.price)[0];
+      this.closeDeal(sh.stall, {shopperId: sh.id, type: sh.type, slots: [o.k], ask: o.it.price, offer: o.it.price, max, patience: 1, patience0: 1, pitches: 0, bundle: false, pitched: false, dealPrice: o.it.price, tell: '', last: 'neighbour'}, o.it.price, false);
+      return;
+    }
+    // neighbour was dearer or had nothing: come back and pay the last ask if it fits
+    const home = sh.home ?? -1;
+    const hs = home >= 0 ? this.stalls[home] : null;
+    if (hs && !sh.patienceOut && this.phase === 2 && (sh.homeAsk ?? 1e9) <= max * 1.08 && hs.stock.length) {
+      const slot = hs.stock.findIndex((it) => it.c === sh.wantCat);
+      if (slot >= 0) {
+        sh.stall = home;
+        const p = D.stallPos(home);
+        sh.tx = p.x > 0 ? 3.9 : -3.9; sh.tz = p.z + 0.2; sh.state = 'walk';
+        sh.returning = true;
+        // closes on arrival through a quick haggle that accepts the old ask
+        sh.wait = 0;
+        this.closeDeal(home, {shopperId: sh.id, type: sh.type, slots: [slot], ask: sh.homeAsk!, offer: sh.homeAsk!, max, patience: 1, patience0: 1, pitches: 0, bundle: false, pitched: false, dealPrice: sh.homeAsk!, tell: '', last: 'came back'}, sh.homeAsk!, !hs.bot);
+        this.fx({k: 'back', s: home});
+        return;
+      }
+    }
+    this.leave(sh);
+  }
+
+  // ---------------- VIP
+  private vipBid(s: Stall): void {
+    if (!s.stock.length) return;
+    let best = 0;
+    s.stock.forEach((it, k) => { if (D.itemValue(it.c, it.i) > D.itemValue(s.stock[best].c, s.stock[best].i)) best = k; });
+    s.vipBid = best;
+  }
+  private resolveVip(): void {
+    let win = -1, score = -1e9;
+    this.stalls.forEach((s, k) => {
+      const it = s.stock[s.vipBid];
+      if (s.vipBid < 0 || !it) return;
+      const v = D.itemValue(it.c, it.i);
+      if (it.price > v * D.VIP_MUL) return;
+      const sc = (v * D.VIP_MUL - it.price) * (1 + 0.12 * s.tier) + s.rep * 0.15 + v * 0.5;
+      if (sc > score) { score = sc; win = k; }
+    });
+    this.vip.state = 2; this.vip.winner = win;
+    console.log('[market] VIP chose stall ' + win + ' from ' + this.stalls.filter((x) => x.vipBid >= 0).length + ' bids');
+    const sh = this.shoppers.find((x) => x.type === 5);
+    if (!sh) return;
+    if (win < 0) { this.leave(sh); this.vip.state = 3; return; }
+    sh.stall = win; sh.state = 'walk';
+    const p = D.stallPos(win);
+    sh.tx = p.x > 0 ? 3.9 : -3.9; sh.tz = p.z + 0.2;
+    this.fx({k: 'vipwin', s: win});
+  }
+  private vipBuy(sh: Shopper): void {
+    const s = this.stalls[sh.stall];
+    const it = s.stock[s.vipBid];
+    this.vip.state = 3;
+    if (!it) { this.leave(sh); return; }
+    const h: Haggle = {shopperId: sh.id, type: 5, slots: [s.vipBid], ask: it.price, offer: it.price, max: it.price, patience: 1, patience0: 1, pitches: 0, bundle: false, pitched: false, dealPrice: it.price, tell: '', last: 'vip'};
+    s.quests.forEach((q) => { if (q.k === 'vip') q.p = 1; });
+    this.closeDeal(sh.stall, h, it.price, !s.bot);
+  }
+
+  // ---------------- quests and progression
+  private questEvent(s: Stall, h: Haggle, price: number, value: number): void {
+    const profitNow = s.coins - s.startCoins;
+    for (const q of s.quests) {
+      const def = D.QUESTS.find((d) => d.key === q.k)!;
+      if (q.done) continue;
+      if (q.k === 'sell') q.p = Math.min(def.goal, q.p + h.slots.length);
+      if (q.k === 'profit') q.p = Math.max(0, Math.min(def.goal, profitNow));
+      if (q.k === 'bundle' && h.bundle) q.p = 1;
+      if (q.k === 'collector' && h.type === 1) q.p = 1;
+      if (q.k === 'student' && h.type === 2) q.p = 1;
+      if (q.k === 'fair') q.p = Math.min(def.goal, s.fair);
+      if (q.k === 'pitch' && h.pitched) q.p = 1;
+      if (q.k === 'tourist' && h.type === 3 && price >= value * 2) q.p = 1;
+      if (q.p >= def.goal) { q.done = true; s.coins += def.reward; s.rep += 2; s.dayRep += 2; this.fx({k: 'quest', s: this.stalls.indexOf(s)}); }
+    }
+  }
+
+  // ---------------- weekly street leaderboard (per player, best weekly total profit)
+  private postScores(): void {
+    const lb = LeaderboardsService.get();
+    for (const s of this.stalls) {
+      if (s.bot || !s.owner) continue;
+      const total = (this.weekly.get(s.key) ?? 0) + Math.max(0, s.coins - s.startCoins);
+      this.weekly.set(s.key, total);
+      lb.updateEntryForPlayer(s.owner, LEADERBOARD, Math.round(total)).catch(() => {});
+    }
+    setTimeout(() => {
+      lb.fetchEntries(LEADERBOARD, {startingRank: 0, numEntries: 3}).then((es) => {
+        this.board = es.map((e) => '#' + e.rank + ' ' + e.playerAlias + ' ' + e.score).join('   ');
+      }).catch(() => { this.board = ''; });
+    }, 1500);
+  }
+
+  // ---------------- client actions
+  @subscribe(MarketActionEvent, {execution: ExecuteOn.Everywhere})
+  onAction(p: MarketActionPayload): void {
+    if (!this.isServer) return;
+    let a: any;
+    try { a = JSON.parse(p.json); } catch { return; }
+    if (a.a === 'autoplay') { this.auto = true; this.day = 1; for (const sh of this.shoppers) sh.state = 'gone'; this.shoppers = []; this.startPhase(0); console.log('[autoplay] server switched to short day'); return; }
+    let si = this.stallOf(p.player);
+    if (si < 0 && p.player) { this.claimStall(p.player); si = this.stallOf(p.player); }
+    if (si < 0) return;
+    const s = this.stalls[si];
+    if (a.a === 'buy' && this.phase === 0) this.buy(s, a.i);
+    if (a.a === 'price' && this.phase <= 1) {
+      const it = s.stock[a.i];
+      if (it) { const step = Math.max(1, Math.round(D.itemValue(it.c, it.i) * 0.1)); it.price = Math.max(1, it.price + step * (a.d > 0 ? 1 : -1)); }
+    }
+    if (a.a === 'tap') this.onTap(si, a.id);
+    if (a.a === 'move') this.onMove(si, a.m);
+    if (a.a === 'vip' && this.vip.state === 1) { this.vipBid(s); this.fx({k: 'vipbid', s: si}); }
+    if (a.a === 'upgrade' && s.tier < 4 && s.rep >= D.TIER_REP[s.tier + 1] && s.coins >= D.TIER_COST[s.tier + 1]) {
+      s.coins -= D.TIER_COST[s.tier + 1]; s.tier++; this.fx({k: 'upgrade', s: si});
+    }
+    if (a.a === 'decor') {
+      const k = s.decor; // decorations are bought in order and only change the look
+      if (k < D.DECOR_COST.length && s.coins >= D.DECOR_COST[k]) { s.coins -= D.DECOR_COST[k]; s.decor++; this.fx({k: 'decor', s: si}); }
+    }
+    this.sendPrivate(si);
+  }
+
+  // ---------------- broadcast
+  private broadcast(): void {
+    const st = this.stalls.map((s) => ({n: s.name, b: s.bot ? 1 : 0, c: s.coins, r: s.rep, tr: s.tier, dc: s.decor, pr: s.coins - s.startCoins,
+      it: s.stock.map((it) => [it.c, it.i, it.price]), h: s.haggle ? s.haggle.shopperId : 0}));
+    const sh = this.shoppers.map((x) => [x.id, x.type, x.slot, Math.round(x.x * 100) / 100, Math.round(x.z * 100) / 100, x.state === 'wait' ? 1 : x.state === 'haggle' ? 2 : 0, x.stall, Math.round(x.pf * 100) / 100]);
+    const state = {p: this.phase, t: Math.max(0, Math.ceil(this.timeLeft)), d: this.day, a: this.auto ? 1 : 0, st, sh,
+      off: this.offers.map((o) => [o.c, o.i, o.cost]), vip: [this.vip.state, Math.ceil(this.vip.t), this.vip.winner]};
+    EventService.sendGlobally(MarketStateEvent, new MarketStatePayload(JSON.stringify(state)));
+  }
+
+  private sendPrivate(si: number): void {
+    const s = this.stalls[si];
+    if (s.bot || !s.owner) return;
+    const h = s.haggle;
+    const counts = D.CATEGORIES.map((_, c) => { let n = 0; for (let i = 0; i < 20; i++) if (s.book.has(c * 20 + i)) n++; return n; });
+    const priv = {
+      s: si, b: s.bought, dr: s.dayRep, sold: s.sold,
+      q: s.quests.map((q) => [q.k, q.p, q.done ? 1 : 0]),
+      bk: counts, bt: s.book.size, fd: s.finds, best: s.best,
+      h: h ? {id: h.shopperId, ty: h.type, sl: h.slots, ask: h.ask, off: h.offer, pt: h.patience, p0: h.patience0, tell: h.tell, last: h.last, pitches: h.pitches} : null,
+      vb: s.vipBid, wk: this.board, wks: this.weekly.get(s.key) ?? 0,
+    };
+    EventService.sendGlobally(MarketPrivateEvent, new MarketPrivatePayload(s.owner, JSON.stringify(priv)));
+  }
+
+  private fx(o: object): void {
+    EventService.sendGlobally(MarketFxEvent, new MarketFxPayload(JSON.stringify(o)));
+  }
+}

@@ -1,0 +1,252 @@
+{
+    "version": 2,
+    "graphs": [
+        {
+            "name": "main",
+            "type": "stateMachine",
+            "outputs": [
+                {
+                    "name": "pose",
+                    "type": "pose"
+                }
+            ],
+            "startingState": "Empty State",
+            "states": [
+                {
+                    "name": "OneShot",
+                    "graph": "OneShot",
+                    "phaseUpdateGraph": "OneShot_phaseUpdateGraph"
+                },
+                {
+                    "name": "Empty State",
+                    "graph": "Empty State",
+                    "empty": true
+                }
+            ],
+            "transitions": [
+                {
+                    "from": "Empty State",
+                    "to": "OneShot",
+                    "event": "OneShot",
+                    "blendTimeSec": 0.15
+                },
+                {
+                    "from": "OneShot",
+                    "to": "OneShot",
+                    "event": "OneShot",
+                    "blendTimeSec": 0.15
+                },
+                {
+                    "from": "OneShot",
+                    "to": "Empty State",
+                    "blendTimeSec": 0.2,
+                    "blendEarly": true,
+                    "conditions": [
+                        {
+                            "variable": "__state_finished",
+                            "value": true,
+                            "operation": "equal"
+                        },
+                        {
+                            "variable": "AbilityBlendEarly",
+                            "value": true,
+                            "operation": "equal"
+                        }
+                    ]
+                },
+                {
+                    "from": "OneShot",
+                    "to": "Empty State",
+                    "blendTimeSec": 0.15,
+                    "blendEarly": false,
+                    "conditions": [
+                        {
+                            "variable": "__state_finished",
+                            "value": true,
+                            "operation": "equal"
+                        },
+                        {
+                            "variable": "AbilityBlendEarly",
+                            "value": false,
+                            "operation": "equal"
+                        }
+                    ]
+                },
+                {
+                    "from": "OneShot",
+                    "to": "Empty State",
+                    "event": "Stop",
+                    "blendTimeSec": 0.1
+                }
+            ]
+        },
+        {
+            "name": "OneShot",
+            "type": "dataflow",
+            "inputs": [
+                {
+                    "name": "inputStatePhase",
+                    "type": "float"
+                }
+            ],
+            "outputs": [
+                {
+                    "name": "pose",
+                    "type": "pose"
+                }
+            ],
+            "nodes": [
+                {
+                    "name": "AbilityClip",
+                    "type": "getAnimationVariable",
+                    "members": {
+                        "variable": "AbilityClip"
+                    }
+                },
+                {
+                    "name": "sampleAnim_1",
+                    "type": "sampleAnim"
+                }
+            ],
+            "links": [
+                [
+                    "AbilityClip:outputAnim",
+                    "sampleAnim_1:inputClip"
+                ],
+                [
+                    ":inputStatePhase",
+                    "sampleAnim_1:inputPhase"
+                ],
+                [
+                    "sampleAnim_1:outputPose",
+                    ":pose"
+                ]
+            ]
+        },
+        {
+            "name": "OneShot_phaseUpdateGraph",
+            "type": "dataflow",
+            "inputs": [
+                {
+                    "name": "currentStatePhase",
+                    "type": "float"
+                },
+                {
+                    "name": "deltaTime",
+                    "type": "float"
+                },
+                {
+                    "name": "phasePerSecond",
+                    "type": "float"
+                }
+            ],
+            "outputs": [
+                {
+                    "name": "newStatePhase",
+                    "type": "float"
+                }
+            ],
+            "nodes": [
+                {
+                    "name": "calculateNewStatePhase",
+                    "type": "mathExpression",
+                    "members": {
+                        "expression": "currentStatePhase + phasePerSecond * deltaTime * playbackRate"
+                    }
+                },
+                {
+                    "name": "Math_exp_ability_speed",
+                    "type": "mathExpression",
+                    "members": {
+                        "expression": "(1/max(animation_duration_phase,0.01))/max(desire_duration,0.01)"
+                    }
+                },
+                {
+                    "name": "abilityDuration_1",
+                    "type": "getDynamicStoreValueFloat",
+                    "members": {
+                        "key": "abilityDuration",
+                        "defaultValue": 1
+                    }
+                }
+            ],
+            "links": [
+                [
+                    ":currentStatePhase",
+                    "calculateNewStatePhase:currentStatePhase"
+                ],
+                [
+                    ":deltaTime",
+                    "calculateNewStatePhase:deltaTime"
+                ],
+                [
+                    ":phasePerSecond",
+                    "calculateNewStatePhase:phasePerSecond"
+                ],
+                [
+                    "calculateNewStatePhase:value",
+                    ":newStatePhase"
+                ],
+                [
+                    "Math_exp_ability_speed:value",
+                    "calculateNewStatePhase:playbackRate"
+                ],
+                [
+                    ":phasePerSecond",
+                    "Math_exp_ability_speed:animation_duration_phase"
+                ],
+                [
+                    "abilityDuration_1:outputValue",
+                    "Math_exp_ability_speed:desire_duration"
+                ]
+            ]
+        },
+        {
+            "name": "Empty State",
+            "type": "dataflow",
+            "inputs": [
+                {
+                    "name": "inputStatePhase",
+                    "type": "float"
+                }
+            ],
+            "outputs": [
+                {
+                    "name": "pose",
+                    "type": "pose"
+                }
+            ],
+            "nodes": [],
+            "links": []
+        }
+    ],
+    "variables": [
+        {
+            "type": "assetId",
+            "name": "AbilityClip",
+            "source": "remap",
+            "default": {
+                "packageOrRemoteId": "16212686674365818645",
+                "ingestionId": "18128354183042990818",
+                "targetId": "3829385675"
+            }
+        },
+        {
+            "type": "float",
+            "name": "abilityDuration",
+            "source": "gameplay",
+            "default": 1
+        },
+        {
+            "type": "bool",
+            "name": "AbilityBlendEarly",
+            "source": "gameplay",
+            "default": false
+        }
+    ],
+    "hierarchy": {
+        "packageOrRemoteId": "16212686674365818645",
+        "ingestionId": "4494789261054954399",
+        "targetId": "3998529611"
+    }
+}

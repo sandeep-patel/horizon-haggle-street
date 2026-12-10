@@ -1,0 +1,13 @@
+CSN2
+V6
+E 60ce68d1-8458-404d-b5e6-700d475bab2f|MusicAmbienceArea
+C Tx|3|P(0,0,0)R(0.0,0.0,0.0)S(1.0,1.0,1.0)
+C NSt|1|{"isAttainable":false}
+C MusicAmbienceArea|-|{"music":"e3c40533-5d4b-47fd-8e57-4ae9638f3fd2","ambience":"f461d35e-8558-407e-bec9-8d9f49fb798e","radius":4.0,"fadeSeconds":1.0,"musicVolumes":{"x":0.25,"y":0.6},"ambienceVolumes":{"x":0.5,"y":0.2},"ambienceReverb":{"x":0.1,"y":0.35},"calmDistance":{"x":10.0,"y":16.0},"actionDistance":{"x":12.0,"y":20.0},"intensity":0.0,"audioEnabled":false}|$D:"@s16212686674365818645/s13199560431099188467/s4237980480"
+EA [{"class":"horizon::NetworkableTemplateEntityAttribute","data":{"isNetworkable":true}}]
+E e3c40533-5d4b-47fd-8e57-4ae9638f3fd2|music|60ce68d1-8458-404d-b5e6-700d475bab2f
+C Tx|3|P(0,1,0)R(0.0,0.0,0.0)S(1.0,1.0,1.0)
+C Snd|17|{"soundEmitterType":"NonSpatial","playVolume":0.0,"loop":true,"startCondition":"None","stopCondition":"None","startLoopAtRandomPosition":false,"minMaxPitch":{"x":1.0,"y":1.0},"minMaxDistance":{"x":1.0,"y":4.0},"audioFalloff":"Linear","reverbSendLevel":0.0}
+E f461d35e-8558-407e-bec9-8d9f49fb798e|ambience|60ce68d1-8458-404d-b5e6-700d475bab2f
+C Tx|3|P(0,1,0)R(0.0,0.0,0.0)S(1.0,1.0,1.0)
+C Snd|17|{"soundEmitterType":"Spatial","playVolume":0.0,"loop":true,"startCondition":"None","stopCondition":"None","startLoopAtRandomPosition":true,"minMaxPitch":{"x":1.0,"y":1.0},"minMaxDistance":{"x":10.0,"y":16.0},"audioFalloff":"Linear","reverbSendLevel":0.1}

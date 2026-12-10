@@ -1,0 +1,39 @@
+{
+    "id": "16212686674365818645",
+    "author": "sandeepatelausteam",
+    "name": "remix_of_2879611305751680_1796893105",
+    "dependencies": [
+        {
+            "name": "meta/assistant",
+            "version": "0.6.16"
+        },
+        {
+            "name": "meta/assistant_experimental",
+            "version": "0.6.18"
+        },
+        {
+            "name": "meta/assistant_provisional",
+            "version": "0.6.15"
+        },
+        {
+            "name": "meta/editor_starter_kit",
+            "version": "1.19.1"
+        },
+        {
+            "name": "meta/shaders_bb",
+            "version": "0.0.29"
+        },
+        {
+            "name": "meta/worlds_sdk",
+            "version": "0.13.6"
+        },
+        {
+            "name": "meta/shaderkit",
+            "version": "1.4.1"
+        },
+        {
+            "name": "meta/editor_kit_shaders",
+            "version": "0.17.1"
+        }
+    ]
+}

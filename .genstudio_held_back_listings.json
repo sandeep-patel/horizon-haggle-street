@@ -1,0 +1,95 @@
+{
+  "entries": [
+    {
+      "files": [
+        {
+          "contentHash": "36980f0b78fbb0ec",
+          "ingestionId": "14370599039523079843",
+          "path": "AMBPubl_Street_Market_Ambience_Light_Walla_Handle_PSE_GEN_pZRz2.wav"
+        },
+        {
+          "contentHash": "f92fac956183d1c9",
+          "ingestionId": "5329001933194655514",
+          "path": "materialMap.json"
+        }
+      ],
+      "ingestionIds": [
+        "14370599039523079843",
+        "5329001933194655514"
+      ],
+      "listingId": "2197130807537096",
+      "name": "ambpubl_street_market_ambience_light_walla_han_pse_gen_pzrz2",
+      "path": "Audio/Ambience/meta/ambpubl_street_market_ambience_light_walla_han_pse_gen_pzrz2"
+    },
+    {
+      "files": [
+        {
+          "contentHash": "83cb9b46cd1e6671",
+          "ingestionId": "15849914186675243261",
+          "path": "materialMap.json"
+        },
+        {
+          "contentHash": "a719c5c3ad499bb8",
+          "ingestionId": "17177501448686005365",
+          "path": "strolling_QZAAJ2001436.wav"
+        }
+      ],
+      "ingestionIds": [
+        "15849914186675243261",
+        "17177501448686005365"
+      ],
+      "listingId": "961604710216049",
+      "name": "strolling_QZAAJ2001436",
+      "path": "Audio/Music/meta/strolling_QZAAJ2001436"
+    },
+    {
+      "author": "meta",
+      "files": [
+        {
+          "contentHash": "9891da3fadacda4f",
+          "ingestionId": "12600411927475145396",
+          "path": "FBsfx_Coins_SingleCoinsCountChange_01.wav"
+        },
+        {
+          "contentHash": "83cb9b46cd1e6671",
+          "ingestionId": "17737175692540965040",
+          "path": "materialMap.json"
+        }
+      ],
+      "ingestionIds": [
+        "12600411927475145396",
+        "17737175692540965040"
+      ],
+      "listingId": "857369043575794",
+      "name": "FBsfx_Coins_SingleCoinsCountChange_01",
+      "packageName": "FBsfx_Coins_SingleCoinsCountChange_01",
+      "path": "Audio/Sfx/meta/FBsfx_Coins_SingleCoinsCountChange_01",
+      "version": "0.0.1"
+    },
+    {
+      "author": "meta",
+      "files": [
+        {
+          "contentHash": "83cb9b46cd1e6671",
+          "ingestionId": "11127205827871761993",
+          "path": "materialMap.json"
+        },
+        {
+          "contentHash": "ef75fb65e26510b5",
+          "ingestionId": "9672829397843185351",
+          "path": "sfxlib_mec_CashRegister_01.wav"
+        }
+      ],
+      "ingestionIds": [
+        "11127205827871761993",
+        "9672829397843185351"
+      ],
+      "listingId": "950698634105738",
+      "name": "sfxlib_mec_CashRegister_01",
+      "packageName": "sfxlib_mec_CashRegister_01",
+      "path": "Audio/Sfx/meta/sfxlib_mec_CashRegister_01",
+      "version": "0.0.1"
+    }
+  ],
+  "schemaVersion": 1
+}

@@ -1,0 +1,6 @@
+CSN2
+V6
+E 837e7df1-8105-44b6-8511-4b5a8bc4b142|PlayerNative
+C Tx|3|{}
+C Plr|14|{"locomotionSpeed":5.0,"jumpSpeed":5.0}
+C horizon::platform_api::NavMeshModifierPlatformComponent|10|{"ignoreFromBuild":true}

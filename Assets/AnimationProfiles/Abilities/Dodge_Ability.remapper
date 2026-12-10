@@ -1,0 +1,19 @@
+{
+    "aliasAnimationMappings": [
+        {
+            "name": "AbilityClip",
+            "animName": "",
+            "targetSpecType": "alias",
+            "alias": {
+                "packageOrRemoteId": "16212686674365818645",
+                "ingestionId": "8485324762651779360",
+                "targetId": "3829385675"
+            }
+        }
+    ],
+    "blendAnimationMappings": [],
+    "randomAnimationMappings": [],
+    "sequenceAnimationMappings": [],
+    "name": "DodgeAbilityPage",
+    "version": 1
+}
