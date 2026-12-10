@@ -147,7 +147,8 @@ export class MarketHud extends Component {
         const who = h.ty === 5 ? 'The VIP' : D.SHOPPERS[h.ty].label;
         vm.hagWho = who + (h.ty === 1 ? ' (loves ' + D.CATEGORIES[s.sh.find((r: number[]) => r[0] === h.id) ? 0 : 0] + ')' : '');
         if (h.ty === 1) vm.hagWho = who;
-        const names = h.sl.map((k: number) => me.it[k] ? D.itemName(me.it[k][0], me.it[k][1]) : '').filter((x: string) => x);
+        // h.sl holds item ids; each stock row is [category, index, price, id]
+        const names = h.sl.map((id: number) => { const it = me.it.find((x: number[]) => x[3] === id); return it ? D.itemName(it[0], it[1]) : ''; }).filter((x: string) => x);
         vm.hagItem = names.join(' + ');
         vm.hagOffer = String(h.off);
         vm.hagAsk = String(h.ask);
