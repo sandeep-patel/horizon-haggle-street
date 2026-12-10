@@ -125,6 +125,58 @@ export const QUESTS: QuestDef[] = [
   {key: 'tourist', text: 'Sell to a Tourist for 2x value', goal: 1, reward: 30},
 ];
 
+// ---- Saved progress: one player variable (PVar) per player holding a small JSON object.
+/** The save slot. Renaming it starts every player from scratch. */
+export const SAVE_VARIABLE = 'haggle_street_save';
+export const SAVE_VERSION = 1;
+/** A stall with nothing to sell and too few coins to restock is topped up to this at Delivery, so nobody is ever stuck. */
+export const STALL_FLOAT = 20;
+export interface SaveData {
+  v: number;
+  /** Coins, with any unsold stock counted at what was paid for it (stock itself is not saved). */
+  coins: number;
+  rep: number;
+  tier: number;
+  decor: number;
+  /** The collection book: one '0' or '1' per item, ITEM_TOTAL characters. */
+  book: string;
+  /** Week the weekly total belongs to (see weekNumber). */
+  week: number;
+  weekTotal: number;
+}
+export function encodeBook(book: Set<number>): string {
+  let out = '';
+  for (let id = 0; id < ITEM_TOTAL; id++) out += book.has(id) ? '1' : '0';
+  return out;
+}
+export function decodeBook(s: unknown): Set<number> {
+  const out = new Set<number>();
+  if (typeof s !== 'string') return out;
+  for (let id = 0; id < ITEM_TOTAL && id < s.length; id++) if (s[id] === '1') out.add(id);
+  return out;
+}
+/** Weeks since 1970 counted from Monday 00:00 UTC, so the weekly total restarts each Monday. */
+export function weekNumber(nowMs: number): number {
+  return Math.floor((Math.floor(nowMs / 86400000) + 3) / 7);
+}
+/** Turns whatever the backend returned into a clean save, or null when the player has none (or it is not one of ours). */
+export function readSave(raw: unknown): SaveData | null {
+  if (raw == null || typeof raw !== 'object') return null;
+  const r = raw as Record<string, unknown>;
+  const int = (x: unknown, lo: number, hi: number): number => (typeof x === 'number' && Number.isFinite(x) ? Math.max(lo, Math.min(hi, Math.round(x))) : lo);
+  if (r.v !== SAVE_VERSION || typeof r.coins !== 'number' || !Number.isFinite(r.coins)) return null;
+  return {
+    v: SAVE_VERSION,
+    coins: int(r.coins, 0, 1e9),
+    rep: int(r.rep, 0, 1e9),
+    tier: int(r.tier, 0, TIER_NAMES.length - 1),
+    decor: int(r.decor, 0, DECOR_NAMES.length),
+    book: encodeBook(decodeBook(r.book)),
+    week: int(r.week, 0, 1e9),
+    weekTotal: int(r.weekTotal, 0, 1e9),
+  };
+}
+
 // ---- UI palette (shared with XAML colours).
 export const PALETTE = {
   sunGold: '#F2C14E',

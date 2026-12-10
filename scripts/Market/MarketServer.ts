@@ -2,7 +2,7 @@
 // shoppers, haggles, VIP, bots, quests) and broadcasts it to every client.
 import {
   Component, component, property, subscribe, ExecuteOn, EventService, NetworkingService,
-  OnEntityStartEvent, OnWorldUpdateEvent, OnPlayerCreateEvent, OnPlayerDestroyEvent, LeaderboardsService,
+  OnEntityStartEvent, OnWorldUpdateEvent, OnPlayerCreateEvent, OnPlayerDestroyEvent, LeaderboardsService, PlayerVariablesService,
 } from 'meta/worlds';
 import type {Entity, Maybe, OnWorldUpdateEventPayload, OnPlayerCreateEventPayload, OnPlayerDestroyEventPayload} from 'meta/worlds';
 import * as D from './MarketData';
@@ -21,6 +21,12 @@ const VIP_WINDOW = 18;
 const GATE_Z = -29;
 const EXIT_Z = 22;
 const LEADERBOARD = 'weekly_street';
+/** Shortest gap between two writes of one player's save (the backend allows 3 a second per variable). */
+const SAVE_MIN_INTERVAL_MS = 1000;
+/** Wait before retrying a failed write. */
+const SAVE_RETRY_MS = 3000;
+/** A read that has not answered by now is treated as failed, so a player is never left unable to buy. */
+const SAVE_LOAD_TIMEOUT_MS = 8000;
 /** Bot stalls show the whole tier ladder along the street. */
 const BOT_TIERS = [1, 3, 0, 2, 4, 2, 1, 3];
 const BOT_NAMES = ['Mabel', 'Ozzie', 'Priya', 'Dez', 'Juno', 'Bart', 'Lola', 'Kit'];
@@ -33,6 +39,12 @@ export type Item = StockItem;
 interface Offer { c: number; i: number; cost: number; price: number; }
 export interface Quest { k: string; p: number; done: boolean; }
 export interface Deal { name: string; shopper: string; price: number; value: number; profit: number; }
+/**
+ * Where a player's saved progress stands. Nothing is written until the saved value has
+ * been read (`loaded`), so a slow read can never overwrite progress with a new player's
+ * defaults; if the read fails the session is played without saving at all (`disabled`).
+ */
+export interface SaveState { loaded: boolean; disabled: boolean; dirty: boolean; writing: boolean; nextWriteAt: number; left: boolean; askedAt: number; }
 export interface Stall {
   owner: Maybe<Entity>; key: string; bot: boolean; name: string;
   coins: number; rep: number; tier: number; decor: number;
@@ -40,6 +52,7 @@ export interface Stall {
   quests: Quest[]; book: Set<number>; best: Deal | null; haggle: Haggle | null; finds: string[];
   /** Id of the item pitched to the VIP, or -1. */
   vipBid: number;
+  save: SaveState;
 }
 
 function rnd(a: number, b: number): number { return a + Math.random() * (b - a); }
@@ -73,6 +86,7 @@ export class MarketServer extends Component {
   private botTimers: number[] = [];
   private board = '';
   private weekly = new Map<string, number>();
+  private week = D.weekNumber(Date.now());
 
   @subscribe(OnEntityStartEvent, {execution: ExecuteOn.Everywhere})
   onStart(): void {
@@ -88,6 +102,7 @@ export class MarketServer extends Component {
       owner, key: owner ? owner.toString() : '', bot: owner == null, name: owner ? 'Trader ' + (i + 1) : BOT_NAMES[i] + ' (bot)',
       coins: D.START_COINS, rep: 0, tier: owner ? 0 : BOT_TIERS[i], decor: 0, stock: [], bought: 0, startCoins: D.START_COINS,
       dayRep: 0, sold: 0, fair: 0, quests: [], book: new Set(), best: null, haggle: null, vipBid: -1, finds: [],
+      save: {loaded: false, disabled: false, dirty: false, writing: false, nextWriteAt: 0, left: false, askedAt: Date.now()},
     };
     if (s.bot) s.rep = D.TIER_REP[s.tier];
     s.quests = this.drawQuests();
@@ -118,6 +133,7 @@ export class MarketServer extends Component {
     s.stock = old.stock.map((it) => ({...it})); // keep what the bot left on the table
     this.stalls[idx] = s;
     console.log('[market] player took stall ' + idx);
+    this.loadSave(s);
     if (this.auto && this.humans() > 1) this.stopAutoplay(); // the demo must never run over someone else's game
     this.sendPrivate(idx);
   }
@@ -133,8 +149,92 @@ export class MarketServer extends Component {
       const waiting = this.shoppers.find((x) => x.id === s.haggle!.shopperId);
       if (waiting) this.leave(waiting);
     }
-    s.owner = null; s.key = ''; s.bot = true; s.name = BOT_NAMES[idx] + ' (bot)'; s.haggle = null;
+    // A fresh bot takes over the stall and whatever is on the table.
+    const bot = this.makeStall(idx, null);
+    bot.stock = s.stock;
+    this.stalls[idx] = bot;
+    // The leaver's unsold stock is counted back at cost, then their progress is saved one last time.
+    s.coins += this.stockCost(s);
+    s.stock = []; s.haggle = null; s.save.left = true;
+    if (s.save.loaded) { s.save.dirty = true; this.trySave(s, true); }
     console.log('[market] stall ' + idx + ' back to a bot');
+  }
+
+  // ---------------- saved progress
+  private stockCost(s: Stall): number { let c = 0; for (const it of s.stock) c += it.cost; return c; }
+
+  /** Reads the player's saved progress and applies it to the stall they just took. */
+  private loadSave(s: Stall): void {
+    const owner = s.owner;
+    if (owner == null) return;
+    PlayerVariablesService.get()
+      .fetchVariable<D.SaveData>(owner, D.SAVE_VARIABLE)
+      .then((raw) => {
+        if (s.save.left || s.save.loaded) return; // they left before it arrived, or it arrived after the timeout
+        const saved = D.readSave(raw);
+        if (saved) this.applySave(s, saved);
+        s.save.loaded = true;
+        this.ensureFloat(s);
+        const idx = this.stalls.indexOf(s);
+        if (idx >= 0) this.sendPrivate(idx);
+      })
+      .catch((error: unknown) => {
+        console.warn('[market] could not read saved progress; this session is played without saving', error);
+        s.save.loaded = true; s.save.disabled = true;
+      });
+  }
+
+  /** Gives up on a read that never answered: the player plays on from the defaults and nothing is written. */
+  private checkLoadTimeout(s: Stall): void {
+    if (s.save.loaded || Date.now() - s.save.askedAt < SAVE_LOAD_TIMEOUT_MS) return;
+    console.warn('[market] saved progress did not load in time; this session is played without saving');
+    s.save.loaded = true; s.save.disabled = true;
+  }
+
+  /** Spending is held back until the save has loaded, so only what was earned in that moment is added on top. */
+  private applySave(s: Stall, saved: D.SaveData): void {
+    const earned = Math.max(0, s.coins - D.START_COINS);
+    s.coins = saved.coins + earned;
+    s.startCoins = s.coins;
+    s.rep = saved.rep + s.rep;
+    s.tier = Math.max(s.tier, saved.tier);
+    s.decor = Math.max(s.decor, saved.decor);
+    for (const id of D.decodeBook(saved.book)) s.book.add(id);
+    if (saved.week === D.weekNumber(Date.now())) this.weekly.set(s.key, saved.weekTotal);
+    console.log('[market] loaded saved progress: ' + s.coins + ' coins, ' + s.rep + ' rep, tier ' + s.tier);
+  }
+
+  private snapshot(s: Stall): D.SaveData {
+    return {v: D.SAVE_VERSION, coins: s.coins + this.stockCost(s), rep: s.rep, tier: s.tier, decor: s.decor,
+      book: D.encodeBook(s.book), week: D.weekNumber(Date.now()), weekTotal: this.weekly.get(s.key) ?? 0};
+  }
+
+  /** Writes the stall's progress if it changed. One write at a time per player; a failed write is retried. */
+  private trySave(s: Stall, now = false): void {
+    const sv = s.save;
+    const owner = s.owner;
+    if (owner == null || s.bot || !sv.loaded || sv.disabled || !sv.dirty || sv.writing) return;
+    if (!now && Date.now() < sv.nextWriteAt) return;
+    sv.writing = true; sv.dirty = false;
+    PlayerVariablesService.get()
+      .setVariable(owner, D.SAVE_VARIABLE, this.snapshot(s))
+      .then(() => {
+        sv.writing = false; sv.nextWriteAt = Date.now() + SAVE_MIN_INTERVAL_MS;
+        if (sv.left && sv.dirty) this.trySave(s, true); // something changed while that write was in flight
+      })
+      .catch((error: unknown) => {
+        sv.writing = false; sv.nextWriteAt = Date.now() + SAVE_RETRY_MS;
+        if (sv.left) { console.warn('[market] could not save a leaving player\'s progress', error); return; }
+        sv.dirty = true;
+        console.warn('[market] could not save progress; retrying', error);
+      });
+  }
+
+  /** Nobody is left unable to play: an empty stall that cannot afford to restock gets a small float. */
+  private ensureFloat(s: Stall): void {
+    if (s.bot || !s.save.loaded || s.stock.length > 0 || s.coins >= D.STALL_FLOAT) return;
+    s.coins = D.STALL_FLOAT;
+    s.save.dirty = true;
   }
 
   private humans(): number { return this.stalls.filter((s) => !s.bot).length; }
@@ -159,6 +259,7 @@ export class MarketServer extends Component {
         this.offers.push({c, i, cost: D.wholesale(c, i), price: D.itemValue(c, i)});
       }
       for (const s of this.stalls) {
+        this.ensureFloat(s);
         s.bought = 0; s.startCoins = s.coins; s.dayRep = 0; s.sold = 0; s.fair = 0; s.best = null; s.haggle = null; s.vipBid = -1; s.finds = [];
         if (this.day > 1) s.quests = this.drawQuests();
       }
@@ -169,7 +270,7 @@ export class MarketServer extends Component {
     if (p === 3) {
       this.postScores();
       for (const sh of this.shoppers) if (sh.state !== 'leave') this.leave(sh);
-      for (const s of this.stalls) s.haggle = null;
+      for (const s of this.stalls) { s.haggle = null; if (!s.bot) s.save.dirty = true; } // the day's result is worth saving
     }
     this.fx({k: 'phase', p});
     console.log('[market] day ' + this.day + ' phase ' + D.PHASE_NAMES[p]);
@@ -193,7 +294,10 @@ export class MarketServer extends Component {
     this.sendTimer -= dt;
     if (this.sendTimer <= 0) { this.sendTimer = BROADCAST_EVERY; this.broadcast(); }
     this.privTimer -= dt;
-    if (this.privTimer <= 0) { this.privTimer = 0.5; for (let i = 0; i < this.stalls.length; i++) if (!this.stalls[i].bot) this.sendPrivate(i); }
+    if (this.privTimer <= 0) {
+      this.privTimer = 0.5;
+      for (let i = 0; i < this.stalls.length; i++) if (!this.stalls[i].bot) { this.checkLoadTimeout(this.stalls[i]); this.sendPrivate(i); this.trySave(this.stalls[i]); }
+    }
   }
 
   // ---------------- delivery
@@ -504,6 +608,8 @@ export class MarketServer extends Component {
   // ---------------- weekly street leaderboard (per player, best weekly total profit)
   private postScores(): void {
     const lb = LeaderboardsService.get();
+    const week = D.weekNumber(Date.now());
+    if (week !== this.week) { this.week = week; this.weekly.clear(); } // a new week starts everyone's total again
     for (const s of this.stalls) {
       if (s.bot || !s.owner) continue;
       const total = (this.weekly.get(s.key) ?? 0) + Math.max(0, s.coins - s.startCoins);
@@ -527,6 +633,7 @@ export class MarketServer extends Component {
   private startAutoplay(): void {
     if (this.humans() > 1) { console.log('[autoplay] refused: other players are on the street'); return; }
     this.auto = true; this.day = 1;
+    for (const s of this.stalls) if (!s.bot) s.save.disabled = true; // a demo run is never written to the player's save
     this.shoppers = [];
     this.startPhase(0);
     console.log('[autoplay] server switched to short day');
@@ -557,7 +664,9 @@ export class MarketServer extends Component {
     if (si < 0 && p.player) { this.claimStall(p.player); si = this.stallOf(p.player); }
     if (si < 0) return;
     const s = this.stalls[si];
-    if (a.a === 'buy' && this.phase === 0 && Number.isInteger(a.i)) this.buy(s, a.i);
+    // Spending waits for the player's saved coins to load, so it is never done with a new player's defaults.
+    const canSpend = s.save.loaded;
+    if (a.a === 'buy' && this.phase === 0 && canSpend && Number.isInteger(a.i)) this.buy(s, a.i);
     if (a.a === 'price' && this.phase <= 1 && Number.isInteger(a.i)) {
       const it = s.stock[a.i];
       if (it) { const step = Math.max(1, Math.round(D.itemValue(it.c, it.i) * 0.1)); it.price = Math.max(1, it.price + step * (a.d > 0 ? 1 : -1)); }
@@ -565,12 +674,12 @@ export class MarketServer extends Component {
     if (a.a === 'tap' && Number.isInteger(a.id)) this.onTap(si, a.id);
     if (a.a === 'move' && MOVES.includes(a.m)) this.onMove(si, a.m);
     if (a.a === 'vip' && this.vip.state === 1) { this.vipBid(s); this.fx({k: 'vipbid', s: si}); }
-    if (a.a === 'upgrade' && s.tier < 4 && s.rep >= D.TIER_REP[s.tier + 1] && s.coins >= D.TIER_COST[s.tier + 1]) {
-      s.coins -= D.TIER_COST[s.tier + 1]; s.tier++; this.fx({k: 'upgrade', s: si});
+    if (a.a === 'upgrade' && canSpend && s.tier < 4 && s.rep >= D.TIER_REP[s.tier + 1] && s.coins >= D.TIER_COST[s.tier + 1]) {
+      s.coins -= D.TIER_COST[s.tier + 1]; s.tier++; s.save.dirty = true; this.fx({k: 'upgrade', s: si});
     }
-    if (a.a === 'decor') {
+    if (a.a === 'decor' && canSpend) {
       const k = s.decor; // decorations are bought in order and only change the look
-      if (k < D.DECOR_COST.length && s.coins >= D.DECOR_COST[k]) { s.coins -= D.DECOR_COST[k]; s.decor++; this.fx({k: 'decor', s: si}); }
+      if (k < D.DECOR_COST.length && s.coins >= D.DECOR_COST[k]) { s.coins -= D.DECOR_COST[k]; s.decor++; s.save.dirty = true; this.fx({k: 'decor', s: si}); }
     }
     this.sendPrivate(si);
   }
