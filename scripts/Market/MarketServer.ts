@@ -24,6 +24,8 @@ const LEADERBOARD = 'weekly_street';
 /** Bot stalls show the whole tier ladder along the street. */
 const BOT_TIERS = [1, 3, 0, 2, 4, 2, 1, 3];
 const BOT_NAMES = ['Mabel', 'Ozzie', 'Priya', 'Dez', 'Juno', 'Bart', 'Lola', 'Kit'];
+/** The haggle moves a client may send. */
+const MOVES = ['accept', 'hold', 'drop', 'bundle', 'pitch', 'walk'];
 
 /** One item on a stall. `id` is unique for the session and is how haggles and VIP bids refer to it. */
 export type Item = StockItem;
@@ -116,6 +118,7 @@ export class MarketServer extends Component {
     s.stock = old.stock.map((it) => ({...it})); // keep what the bot left on the table
     this.stalls[idx] = s;
     console.log('[market] player took stall ' + idx);
+    if (this.auto && this.humans() > 1) this.stopAutoplay(); // the demo must never run over someone else's game
     this.sendPrivate(idx);
   }
 
@@ -133,6 +136,8 @@ export class MarketServer extends Component {
     s.owner = null; s.key = ''; s.bot = true; s.name = BOT_NAMES[idx] + ' (bot)'; s.haggle = null;
     console.log('[market] stall ' + idx + ' back to a bot');
   }
+
+  private humans(): number { return this.stalls.filter((s) => !s.bot).length; }
 
   private stallOf(player: Maybe<Entity>): number {
     if (player == null) return -1;
@@ -512,24 +517,53 @@ export class MarketServer extends Component {
     }, 1500);
   }
 
+  // ---------------- autoplay (the self-playing demo used for test runs)
+  /**
+   * Autoplay shortens the day and holds the end card for the whole street, so it
+   * only runs while at most one player is here, and it ends as soon as a second
+   * player joins. Any client can send the request, so it must never be able to
+   * take over a shared game.
+   */
+  private startAutoplay(): void {
+    if (this.humans() > 1) { console.log('[autoplay] refused: other players are on the street'); return; }
+    this.auto = true; this.day = 1;
+    this.shoppers = [];
+    this.startPhase(0);
+    console.log('[autoplay] server switched to short day');
+  }
+  private stopAutoplay(): void {
+    if (!this.auto) return;
+    this.auto = false;
+    this.shoppers = [];
+    this.startPhase(0);
+    console.log('[autoplay] stopped: another player joined');
+  }
+
   // ---------------- client actions
+  /**
+   * Known limit: network events carry no caller identity, so `p.player` is whatever
+   * the sending client put in the payload. A modified client could act for another
+   * player's stall. Closing that needs a per-player token handed out over an RPC on
+   * the player's own character, as scripts/ItemSystem/container/ItemRequestServer.ts does.
+   */
   @subscribe(MarketActionEvent, {execution: ExecuteOn.Everywhere})
   onAction(p: MarketActionPayload): void {
     if (!this.isServer) return;
     let a: any;
     try { a = JSON.parse(p.json); } catch { return; }
-    if (a.a === 'autoplay') { this.auto = true; this.day = 1; for (const sh of this.shoppers) sh.state = 'gone'; this.shoppers = []; this.startPhase(0); console.log('[autoplay] server switched to short day'); return; }
+    if (a == null || typeof a !== 'object' || typeof a.a !== 'string') return;
+    if (a.a === 'autoplay') { this.startAutoplay(); return; }
     let si = this.stallOf(p.player);
     if (si < 0 && p.player) { this.claimStall(p.player); si = this.stallOf(p.player); }
     if (si < 0) return;
     const s = this.stalls[si];
-    if (a.a === 'buy' && this.phase === 0) this.buy(s, a.i);
-    if (a.a === 'price' && this.phase <= 1) {
+    if (a.a === 'buy' && this.phase === 0 && Number.isInteger(a.i)) this.buy(s, a.i);
+    if (a.a === 'price' && this.phase <= 1 && Number.isInteger(a.i)) {
       const it = s.stock[a.i];
       if (it) { const step = Math.max(1, Math.round(D.itemValue(it.c, it.i) * 0.1)); it.price = Math.max(1, it.price + step * (a.d > 0 ? 1 : -1)); }
     }
-    if (a.a === 'tap') this.onTap(si, a.id);
-    if (a.a === 'move') this.onMove(si, a.m);
+    if (a.a === 'tap' && Number.isInteger(a.id)) this.onTap(si, a.id);
+    if (a.a === 'move' && MOVES.includes(a.m)) this.onMove(si, a.m);
     if (a.a === 'vip' && this.vip.state === 1) { this.vipBid(s); this.fx({k: 'vipbid', s: si}); }
     if (a.a === 'upgrade' && s.tier < 4 && s.rep >= D.TIER_REP[s.tier + 1] && s.coins >= D.TIER_COST[s.tier + 1]) {
       s.coins -= D.TIER_COST[s.tier + 1]; s.tier++; this.fx({k: 'upgrade', s: si});
