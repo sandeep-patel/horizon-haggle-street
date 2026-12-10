@@ -383,7 +383,7 @@ export class MarketClient extends Component {
           else if (h.pt <= 1) MarketClient.send({a: 'move', m: 'walk'});
           else if (h.pitches < 1 && h.ty !== 2) MarketClient.send({a: 'move', m: 'pitch'});
           else if (h.ty === 4 && h.sl.length < 2 && me.it.length > 1) MarketClient.send({a: 'move', m: 'bundle'});
-          else MarketClient.send({a: 'move', m: h.pt > 2 ? 'hold' : 'drop'});
+          else MarketClient.send({a: 'move', m: h.pt > 2 && !String(h.last).includes('will not budge') ? 'hold' : 'drop'}); // holding a price they think is silly gets nowhere
           void cost; stuck = 0; timer = 1.4; // let each move read on screen
         } else {
           const w = s.sh.find((r: number[]) => r[5] === 1 && r[6] === pv.s);

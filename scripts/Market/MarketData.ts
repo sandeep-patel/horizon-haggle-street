@@ -106,6 +106,19 @@ export const SHOPPERS: ShopperType[] = [
   {key: 'Tourist', label: 'Tourist', maxMul: 1.6, open: 0.55, patienceMin: 4, patienceMax: 5, pitch: 0.15, bundle: 1.0, weight: 3},
   {key: 'Reseller', label: 'Reseller', maxMul: 1.0, open: 0.45, patienceMin: 3, patienceMax: 4, pitch: 0.05, bundle: 1.6, weight: 2},
 ];
+// ---- Haggle tuning.
+/**
+ * A shopper only negotiates while the ask is within this multiple of their hidden
+ * maximum. Above it they think the price is silly: their offer does not move, and
+ * the only ways forward are to drop the price, win them over with a Pitch, or take
+ * what they have already offered. Without this, pricing everything sky-high and
+ * pressing Hold then Accept won every haggle.
+ */
+export const HAGGLE_RANGE = 1.25;
+/** How far a shopper's offer moves toward their hidden maximum after each kind of move, while the ask is in range. */
+export const RAISE_DROP = 0.35; // you gave ground, so they do too
+export const RAISE_HOLD = 0.15; // standing firm earns a little
+export const RAISE_OTHER = 0.25; // pitch or bundle
 export const COLLECTOR_FAV_MUL = 2.1;
 export const STUDENT_COINS = 3;
 export const VIP_MUL = 2.6;

@@ -63,7 +63,8 @@ export function newHaggle(sh: Shopper, s: StallLike, reserved?: Set<number>): Ha
   const p0 = sh.type === 2 ? 3 : Math.round(rnd(t.patienceMin, t.patienceMax + 0.49));
   const offer = sh.type === 2 ? Math.min(2, D.STUDENT_COINS) : Math.max(1, Math.round(max * t.open));
   return {shopperId: sh.id, type: sh.type, itemIds: [it.id], ask: it.price, offer, max, patience: p0, patience0: p0,
-    pitches: 0, bundle: false, pitched: false, dealPrice: 0, tell: tellFor(1), last: 'opens at ' + offer};
+    pitches: 0, bundle: false, pitched: false, dealPrice: 0, tell: tellFor(1),
+    last: sh.type === 2 ? 'Has exactly ' + D.STUDENT_COINS + ' coins: take their offer or let them go' : 'opens at ' + offer};
 }
 
 /**
@@ -109,10 +110,20 @@ export function applyMove(h: Haggle, move: string, s: StallLike, reserved?: Set<
   const accF = 0.86 + 0.14 * (1 - pf);
   if (h.ask <= h.offer || h.ask <= h.max * accF) { h.dealPrice = h.ask; h.last += ' - deal!'; return 'deal'; }
   if (h.patience <= 0) { h.last = 'Out of patience'; return 'out'; }
-  // shopper raises their offer toward their hidden maximum
-  const raise = move === 'hold' ? 0.4 : move === 'drop' ? 0.25 : 0.3;
-  h.offer = Math.min(h.max, Math.round(h.offer + (h.max - h.offer) * raise + (move === 'hold' ? 1 : 0)));
-  if (h.type === 2) h.offer = Math.min(D.STUDENT_COINS, h.offer + 1);
+  if (h.type === 2) {
+    // the Broke Student scrapes together their last coin, and that is all there is
+    h.offer = Math.min(D.STUDENT_COINS, h.offer + 1);
+    h.last += ' / they offer ' + h.offer;
+    return 'go';
+  }
+  // A price they think is silly gets no counter-offer at all: drop it, pitch them, or take what is on the table.
+  if (h.ask > h.max * D.HAGGLE_RANGE) {
+    h.last += ' / too dear for them - they will not budge';
+    return 'go';
+  }
+  // Otherwise they come up toward their hidden maximum: most when you give ground, least when you stand firm.
+  const raise = move === 'drop' ? D.RAISE_DROP : move === 'hold' ? D.RAISE_HOLD : D.RAISE_OTHER;
+  h.offer = Math.min(h.max, Math.round(h.offer + (h.max - h.offer) * raise));
   h.last += ' / they offer ' + h.offer;
   return 'go';
 }
