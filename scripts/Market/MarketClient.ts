@@ -377,7 +377,8 @@ export class MarketClient extends Component {
         if (s.vip[0] === 1 && pv.vb < 0) MarketClient.send({a: 'vip'});
         const h = pv.h;
         if (h) {
-          const cost = h.sl.reduce((a: number, k: number) => a + (me.it[k] ? D.wholesale(me.it[k][0], me.it[k][1]) : 0), 0);
+          // h.sl holds item ids; each stock row is [category, index, price, id]
+          const cost = h.sl.reduce((a: number, id: number) => { const it = me.it.find((x: number[]) => x[3] === id); return a + (it ? D.wholesale(it[0], it[1]) : 0); }, 0);
           if (h.off >= Math.max(cost * 1.25, h.ask * 0.85) || (h.pt <= 1 && h.off > cost)) MarketClient.send({a: 'move', m: 'accept'});
           else if (h.pt <= 1) MarketClient.send({a: 'move', m: 'walk'});
           else if (h.pitches < 1 && h.ty !== 2) MarketClient.send({a: 'move', m: 'pitch'});
